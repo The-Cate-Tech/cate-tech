@@ -1,0 +1,485 @@
+# An All-Purpose Enterprise Linux Desktop — Design & Strategy Document
+
+**Working concept:** a downstream-of-RHEL distribution for people who do everything on one powerful machine — game, edit video, run local LLMs, host services, and reach it all remotely — without those roles fighting each other, without telemetry, and without the newcomer having to learn LVM to get their second SSD mounted.
+
+**Status:** planning. No code written. This document is the strategy, the hard constraints, and the phased path.
+
+**Companion document:** `rocky-homelab-full-handoff.md` — the practical field notes this plan grew out of.
+
+---
+
+## 1. The Thesis
+
+Every existing distro picks a lane:
+
+| Distro | Lane | Why it doesn't fit |
+|---|---|---|
+| Bazzite | Gaming, immutable | Telemetry; immutability limits tinkering; Fedora's release churn |
+| CachyOS | Performance gaming | Arch base — bleeding edge means breakage |
+| Fedora Workstation | Desktop | 13-month lifecycle; constant major-version churn |
+| Rocky / RHEL | Server | 10-year stability, but newcomer-hostile as a desktop |
+| Pop!\_OS / Mint | Newcomer desktop | Ubuntu base; weak on server/homelab roles |
+
+Nobody serves the person with a **single high-end box that has to be a workstation, a game rig, a media server, and a homelab node at the same time.** That person exists in large numbers and currently solves it by fighting their distro.
+
+**Positioning statement:** Enterprise-grade stability and security posture, desktop-grade usability, and first-class support for the four roles a modern enthusiast machine actually plays — simultaneously.
+
+**Three non-negotiables:**
+1. **No telemetry.** Not opt-out. Not anonymized. None.
+2. **Stable base.** RHEL lifecycle, not a 13-month treadmill.
+3. **It works out of the box** for the things this audience actually does.
+
+---
+
+## 2. The Hard Constraints (Read This First)
+
+These are structural. Every design decision downstream is shaped by them. Getting these wrong wastes years.
+
+### 2.1 ⚠️ EL10 has NO multilib. This is the single biggest constraint.
+
+Rocky Linux 10, RHEL 10, and CentOS Stream 10 **dropped i686/32-bit packages entirely.** There are no 32-bit libraries in the x86_64 repos, at all.
+
+This matters enormously because:
+- The **Steam client itself is 32-bit**
+- **Wine/Proton traditionally need 32-bit libraries** for 32-bit Windows titles
+- A large fraction of the Steam back catalogue is 32-bit
+
+When Ubuntu tried this in 19.10, Valve publicly dropped official support for the distro and Canonical reversed course. Fedora has debated the same move for Fedora 44 and it remains contentious.
+
+**But it is survivable, and the escape hatch is already proven on the reference machine:**
+
+| Path | Viability |
+|---|---|
+| **Steam via Flatpak** | ✅ **Works today.** The Flatpak runtime ships `org.freedesktop.Platform.Compat.i386` — 32-bit compatibility lives *inside the sandbox*, independent of the host. This is why Steam already works on the reference Rocky 10 box. |
+| Steam native RPM | ❌ Dead on EL10. No 32-bit deps available. |
+| Wine native (WoW64 build) | ⚠️ Viable but immature. Wine's new WoW64 mode runs 32-bit Windows apps on 64-bit-only hosts, with known performance regressions for 32-bit OpenGL titles. |
+| Rebuild an i686 multilib repo | ❌ Enormous. Essentially re-bootstrapping an architecture. Not a one-person job. |
+
+**DECISION: Flatpak is the gaming runtime. Embrace it, don't fight it.**
+
+This is not a compromise position — it's arguably the *correct* architecture. The sandbox insulates the game runtime from the stable-but-old host, which is exactly what you want when the host is on a 10-year lifecycle. It also means the gaming layer can move fast while the base stays frozen.
+
+**What the distro adds on top** (this is where the real value is — all of these are current, genuine Flatpak Steam friction points):
+- Steam Flatpak **pre-installed and pre-permissioned** — filesystem access to secondary drives and game libraries already granted, so games on a second SSD just work
+- **NVIDIA runtime extension version-matching automated** — Flatpak needs `org.freedesktop.Platform.GL.nvidia-XXX-YY` to match the host driver exactly; when they drift, games break in confusing ways. A hook that keeps them in sync eliminates a whole class of "it worked yesterday" bug reports.
+- **Controller udev rules shipped by default** (see §5.4)
+- MangoHud, Gamescope, vkBasalt available and wired up
+
+### 2.2 ⚠️ EL's Mesa is old — which inverts the usual Linux GPU advice
+
+RHEL ships conservative, enterprise-validated Mesa. For AMD and Intel GPUs — which depend entirely on Mesa for Vulkan/OpenGL — that means **materially worse gaming performance and compatibility than Fedora or Arch**, and missing support for GPUs newer than the Mesa snapshot.
+
+NVIDIA is barely affected, because the proprietary driver ships its own complete userspace stack independent of Mesa.
+
+**This is a genuinely counterintuitive and important finding: an EL-based gaming distro is naturally *better* for NVIDIA than for AMD** — the exact inverse of conventional Linux gaming wisdom. It also happens to align with the reference hardware (RTX 4070 Ti Super).
+
+**Options:**
+- **Lean into it.** Market NVIDIA-first. Honest, differentiated ("the Linux distro where NVIDIA is the first-class citizen"), and nobody else occupies that position.
+- **Ship newer Mesa from a custom repo.** Doable, real maintenance burden, and partially undermines the stability story.
+- **Mesa via Flatpak runtime for games only.** The Flatpak runtime carries its own Mesa — so *games* get modern Mesa even when the host doesn't. Desktop compositing stays on the old stable Mesa. This is quietly elegant and mostly free.
+
+**DECISION: (3) as the default, with (1) as the marketing posture.** Games get the Flatpak runtime's Mesa. The desktop gets the boring stable one. Document the AMD caveat honestly rather than letting users discover it.
+
+### 2.3 ⚠️ Kernel 6.12 will age
+
+RHEL 10 ships kernel 6.12 and will backport selectively for a decade. New GPUs, Wi-Fi chips, and handheld controllers released in year three will not be supported by the stock kernel.
+
+**Options:** ELRepo `kernel-ml` (mainline) as an *opt-in* alternative, presented as "new hardware support, outside the stability guarantee." Never the default. A one-click toggle in the setup tool with a clear explanation of the tradeoff.
+
+### 2.4 ⚠️ x86-64-v3 baseline
+
+EL10 default x86 media requires **x86-64-v3** (roughly Haswell/2013 and newer, AVX2 required). Anything older cannot install. Document this prominently — it will otherwise generate a steady trickle of confused bug reports from people with older hardware.
+
+### 2.5 ⚠️ Legal: what cannot ship on the ISO
+
+The "always legal" stipulation is a design constraint, and a few popular asks fail it:
+
+| Software | Can it be pre-installed? | Correct approach |
+|---|---|---|
+| **DaVinci Resolve** | ❌ No. Proprietary, EULA prohibits redistribution. | Ship a **first-run installer helper** that downloads from Blackmagic and applies the known EL fixes. This is nearly as good a user experience and is clean. |
+| **MakeMKV** | ❌ No. `makemkv-bin` is a closed-source blob. | Same pattern — a verifying installer script. |
+| **NVIDIA driver** | ⚠️ Conditional. RPM Fusion nonfree redistributes under NVIDIA's license terms. | Depend on RPM Fusion rather than mirroring it yourself, at least initially. |
+| **Media codecs** | ⚠️ Patent-encumbered. | Same — RPM Fusion. This is exactly why it exists. |
+| **Xodus** | ⚠️ Reverse-engineered Microsoft runtime. | Novel legal territory. Ship as an opt-in component with clear provenance and upstream credit. **Do not** bundle anything requiring circumvention of DRM. |
+
+**"Ships with DaVinci Resolve" must be worded as "one-click DaVinci Resolve setup."** The difference is legally significant and the user experience is nearly identical.
+
+### 2.6 ⚠️ Trademark
+
+You cannot call it Rocky, or use Rocky/Red Hat branding. A derivative needs its own name, logo, and a clear "built on Rocky Linux" attribution consistent with their trademark policy. Worth reading RESF's policy before picking a name.
+
+---
+
+## 3. Architecture: What This Actually Is
+
+### 3.1 Not a rebuild. A respin.
+
+| Approach | Verdict |
+|---|---|
+| Rebuild RHEL from source (what Rocky does, via Peridot) | ❌ **No.** Enormous infrastructure. Rocky already does this well. Zero differentiation. |
+| **Respin on top of Rocky** — Rocky base + extra repos + curated packages + custom kickstart + custom defaults | ✅ **Yes.** This is the answer. |
+| Immutable / bootc image-based (the Bazzite model) | ❌ Conflicts with the stated goal. Immutability is precisely what was disliked about Bazzite, and this audience tinkers. |
+
+**You inherit from Rocky:** the entire security update pipeline, 10-year lifecycle, SELinux policy, a QA'd base. That is millions of dollars of work you get for free and must not duplicate.
+
+**You add:** repos, packages, defaults, installer, a setup tool, identity, and documentation.
+
+### 3.2 Build toolchain
+
+Red Hat already ships everything needed:
+
+- **`lorax`** — builds the Anaconda installer boot image and installation tree
+- **`mkksiso`** — embeds a kickstart file into an existing ISO (this alone gets you a working custom installer)
+- **`osbuild-composer` / `image-builder`** — TOML blueprints → images. Supports `[customizations.installer.kickstart]` and `partitioning_mode = "lvm"` directly, which addresses the exact partitioning complaint that started this whole idea.
+
+Minimum viable path to a real ISO:
+
+```bash
+# 1. Write ks.cfg (packages, partitioning, repos, post-install)
+# 2. Embed it
+mkksiso --ks ks.cfg Rocky-10.2-x86_64-dvd.iso custom-distro.iso
+# 3. Test in a VM
+```
+
+That is a working custom distro ISO in an afternoon. Everything after that is refinement.
+
+### 3.3 Desktop: KDE Plasma
+
+Not a close call:
+- Rocky 10 GNOME is **Wayland-only** (X11 session dropped upstream in RHEL 10). KDE still ships a real X11 session — the escape hatch that makes DaVinci Resolve usable at full performance (Resolve has no native Wayland support and runs degraded under XWayland).
+- Configurable enough for genuinely different default layouts
+- Familiar to Windows switchers
+- Already the reference platform
+
+Ship a **Wayland session by default, X11 session available at login**, and have the Resolve helper explain when to use which.
+
+---
+
+## 4. Storage: Fix the Thing That Started This
+
+The originating complaint: Rocky's installer didn't partition all selected disks, requiring manual `pvcreate`/`vgcreate`/`lvcreate` afterward. Then, separately, root filled at 70GB while 1.8TB sat unused in another volume group.
+
+Both are the same root problem: **space committed to the wrong place at install time, with no easy path to move it.**
+
+**Design:**
+
+1. **LVM thin provisioning by default.** One pool, thin volumes for `/`, `/home`, and project storage. They share free space dynamically instead of being pre-committed. Root cannot fill while terabytes sit idle elsewhere.
+
+2. **Every selected disk actually gets used.** A guided flow that asks intent in plain language and then does the right thing:
+   - "This disk is for the system"
+   - "This disk is for games"
+   - "This disk is for video projects" (striped, if multiple selected)
+   - "This disk is for media/storage"
+   - "Leave this disk alone"
+
+3. **Auto-generated fstab with UUIDs, mounted, owned by the user, ready to use.** No post-install chown ritual.
+
+4. **`installonly_limit=3` by default** in `/etc/dnf/dnf.conf` — caps kernel retention. This is a one-line fix for a problem that filled a 70GB root on the reference machine.
+
+5. **Thin pool monitoring on by default.** Thin provisioning's failure mode (pool exhaustion) is worse than a full filesystem, so `thin_pool_autoextend_threshold` must be configured and a desktop notification wired up. **Do not ship thin provisioning without this.**
+
+6. **A post-install storage tool.** "Add this new disk to my project pool" as a GUI action, not a five-command LVM sequence.
+
+---
+
+## 5. The Pillars
+
+### 5.1 GPU: Allocation and Contention
+
+This is the most under-served area in Linux distros and the one where this concept can differentiate hardest — because **this audience's GPU is doing four jobs**, and today they silently fight.
+
+On the reference machine, the RTX 4070 Ti Super is simultaneously wanted by: game rendering, DaVinci Resolve (CUDA/OpenCL), local LLM inference (CUDA + large VRAM), and Jellyfin transcoding (NVENC).
+
+**Out of the box:**
+- NVIDIA proprietary driver installed and working, **with Secure Boot module signing handled** (MOK enrollment guided during first boot, not left as an exercise)
+- `akmod`-based so it survives kernel updates without manual DKMS intervention
+- CUDA toolkit available as a one-click add-on (needed for LLMs and Resolve)
+- **NVENC wired up for Jellyfin/transcoding by default** — this is free performance most self-hosters never enable
+- `nvidia-persistenced` enabled — avoids driver re-initialization latency
+- Flatpak GL runtime version-matching automated (see §2.1)
+
+**The genuinely novel piece — a GPU role manager:**
+
+A small tool (CLI + tray applet) that makes GPU contention visible and manageable:
+- Live view: what's holding VRAM right now, and how much
+- **Warn before starting a game while an LLM holds 10GB of VRAM** — currently this just fails confusingly or thrashes
+- Profiles: "Gaming" (unload LLM, cap background transcode), "Editing" (reserve VRAM for Resolve), "Server" (headless, NVENC available, LLM resident)
+- Power limit and clock profiles per mode (`nvidia-smi -pl`)
+
+Nobody ships this. On a 16GB card doing four jobs it is the difference between "works" and "mysteriously broken."
+
+**Multi-GPU / passthrough (advanced, later):**
+- PRIME offload configured for hybrid setups (`__NV_PRIME_RENDER_OFFLOAD`, `DRI_PRIME`)
+- VFIO passthrough helper for users with two GPUs who want a Windows VM for anticheat titles — this is a legitimate, legal answer to "games that will never work on Linux"
+
+### 5.2 Gaming
+
+Given §2.1 and §2.2, the stack is: **Flatpak Steam + Proton + Flatpak runtime Mesa/NVIDIA + host NVIDIA driver.**
+
+**Ship configured:**
+- Steam (Flatpak) with permissions pre-granted for secondary drives
+- Lutris, Heroic (GOG/Epic/Amazon) — Flatpak
+- ProtonUp-Qt for GE-Proton management
+- MangoHud, Gamescope, vkBasalt
+- Controller support: Xbox (BLE and USB), PlayStation, Steam Controller, generic HID — **udev rules shipped**
+- **Steam Input guidance surfaced** — the reference machine hit a Fallout 76 controller bug caused entirely by Steam Input, not Proton. A "controller not working in one game?" troubleshooting entry saves hours.
+- Gamemode
+- Sensible sysctls for gaming (`vm.max_map_count` in particular — Proton titles need it raised)
+
+**Xbox controller specifics worth baking in** (learned the hard way on the reference box): modern Xbox Wireless Controllers pair over **BLE**, and `bluetoothctl`'s default scan only does classic BR/EDR — it will never find them. Ship either a patched default or a pairing helper that uses `transport=le`. Also: stock kernel HID handles these fully — analog triggers and all — so `xpadneo` is not needed and shouldn't be shipped.
+
+**Anticheat: be honest.** Kernel-level anticheat (Vanguard, some EAC/BattlEye configurations) will not work. Say so plainly on the website. The VFIO passthrough path is the honest answer for people who need those titles.
+
+### 5.3 Creative / Media Production
+
+**DaVinci Resolve — the flagship.** Rocky is Blackmagic's *official reference distro* for Resolve, and yet the installer fails on Rocky 10. Fixing that properly is a legitimately strong differentiator, and the fixes are already known:
+
+- The `.run` is an **AppImage** — must be run directly, never manually extracted and the inner `installer` binary executed (that causes the installer to offer only "Uninstall")
+- FUSE2 compat required (`fuse`, `fuse-libs`) — EL10 ships FUSE3
+- **The zlib fix**: EL10 ships `zlib-ng-compat`, which provides `libz.so.1` and declares `Provides: zlib`, but does not register under the literal package *name* `zlib`. Blackmagic's checker does a literal name lookup and fails. Solution: an empty dummy RPM named `zlib`, force-installed with `--nodeps`.
+
+**The distro should simply ship that dummy `zlib` package in its own repo.** One package, and a whole class of failure disappears for every user, forever. This is the single highest-leverage item in this entire document.
+
+Add: a first-run Resolve helper that downloads, installs, applies fixes, and offers to set project/cache paths to fast storage.
+
+**Cameras — the Lumix problem (and USB cameras generally):**
+
+Research findings, which are less rosy than hoped:
+- `libgphoto2` is the foundation; `gphoto2`, Entangle, digiKam, Darktable, Shotwell all sit on it
+- **Panasonic officially supports only Windows and macOS for tethering.** Their own Linux statement is essentially "it mounts as Mass Storage."
+- **Many Lumix bodies don't support USB PTP tethering at all.** Reports indicate GH4, GH5, GX80 and newer full-frame do; many G/GX bodies don't. Anything else must go over Wi-Fi HTTP or BLE.
+- Panasonic has published a **tethering SDK** for recent full-frame and m4/3 bodies, gated behind a valid camera serial number
+- **The #1 practical failure** is not driver support — it's `gvfs-gphoto2-volume-monitor` auto-claiming the USB device, producing `Could not claim interface 0 (Device or resource busy)`
+
+**What the distro can genuinely deliver:**
+1. `libgphoto2` + `gphoto2` + Entangle + Darktable **pre-installed**
+2. **udev rules that stop gvfs from auto-claiming camera devices** when tethering tools are running — this single fix resolves the most common failure
+3. A **"Camera Mode" toggle** — one click to release the device from gvfs and hand it to the tethering app
+4. **`v4l2loopback` shipped and configured**, with a helper to pipe `gphoto2 --stdout-size` through ffmpeg into a virtual webcam — this is how you get "LUMIX Webcam Software" behavior on Linux, and Panasonic ships no Linux version
+5. **Capture card path documented as the reliable alternative.** The reference machine has an EZ Cap; for clean HDMI out to a UVC capture device, this bypasses all PTP limitations and is the honest recommendation for anyone whose body doesn't support USB tethering. A capture card is a better answer than fighting a camera that was never going to cooperate.
+6. A **camera compatibility page** that tells users the truth about their specific model before they buy or waste a weekend
+
+**Also ship:** Kdenlive, OBS Studio (with NVENC preconfigured and v4l2loopback available), Blender, GIMP, Krita, Inkscape, Audacity/Ardour, HandBrake (**Flatpak specifically** — it bundles its own encoder and sidesteps the RPM Fusion / `ffmpeg-free` conflict that bites on EL), MakeMKV helper script.
+
+**Ship a codec/ffmpeg policy that actually works.** The RPM Fusion `ffmpeg-libs` vs EPEL `libavcodec-free`/`libswscale-free` conflict bit the reference machine repeatedly — during the Jellyfin install, during the MakeMKV build. **Pick one stack, configure repo priorities so it can't conflict, and document it.** This is unglamorous and enormously valuable.
+
+### 5.4 Server / Homelab
+
+RHEL's actual strength, largely wasted on desktop users.
+
+**Ship configured:**
+- **Cockpit** enabled by default, reachable on the local network — a genuine web GUI for storage, services, logs, containers, updates. Newcomers love it. It's already in RHEL and almost nobody turns it on.
+- **Podman** (rootless by default — a real security advantage over Docker)
+- **Quadlet** — systemd-native container units, the modern RHEL way. Vastly better than docker-compose for services that must survive reboots.
+
+**The differentiating feature — a curated Quadlet library:**
+
+A one-click catalog of homelab services as pre-written, pre-hardened Quadlet units:
+- Jellyfin (**with NVENC hardware transcoding already configured**)
+- Nextcloud, Immich, Paperless-ngx
+- Home Assistant
+- Vaultwarden
+- Pi-hole / AdGuard Home
+- Navidrome, Audiobookshelf
+- Gitea/Forgejo
+
+Each: correct storage paths, correct SELinux labels (`:Z` mount flags — the #1 thing that breaks containers on EL and confuses newcomers), sane defaults, auto-start on boot, resource limits so a service can't starve the desktop.
+
+**This is "homelab in a box" and it is a genuinely compelling reason to pick this distro.**
+
+**Also fix the thing that bit the reference machine twice:** services installed as Flatpaks (Jellyfin, in that case) **do not get a systemd unit and do not survive reboot.** Any service the distro offers should either be a Quadlet or come with its systemd user unit and `loginctl enable-linger` already handled.
+
+### 5.5 Remote Access
+
+The reference machine already runs Tailscale for exactly this. Generalize it.
+
+**Ship:**
+- **Tailscale** pre-installed, first-run setup offered. Mesh VPN, no port forwarding, no exposure to internet-wide scanners. The correct default posture for reaching a home machine.
+- **Sunshine** (host) + Moonlight guidance (clients) — low-latency game/desktop streaming, NVENC-accelerated, works on Wayland. **Sunshine + Tailscale is a spectacular combination** and almost nobody has it set up because each piece alone is fiddly.
+- **KRDP** (KDE's RDP server) for ordinary remote desktop on Wayland
+- RustDesk as a self-hosted TeamViewer alternative
+- SSH hardened by default: key-only, no root login, fail2ban configured
+
+**⚠️ Document the VPN conflict.** Running a commercial VPN (ProtonVPN etc.) alongside Tailscale causes real, hard-to-diagnose breakage — on the reference machine, Proton passed DNS queries fine while silently dropping the TCP connection to Tailscale's control plane, leaving the node "offline" with no obvious cause. Ship:
+- A **detection hook** that notices two VPNs competing and says so plainly
+- Correct `systemd` ordering so `tailscaled` initializes *after* a competing tunnel has claimed the routing table
+- A documented troubleshooting entry
+
+This is exactly the kind of multi-hour mystery that makes people give up on Linux.
+
+**Also document the Android one-VPN-slot limitation** — on Android and Android TV only one app can hold the system VPN slot, so Tailscale and a commercial VPN cannot both be active on a client device. Not fixable, but knowing it prevents an afternoon of confusion.
+
+### 5.6 Privacy & Security Posture
+
+Must be substance, not marketing.
+
+**Defaults:**
+- **Zero telemetry.** No opt-out because there is nothing to opt out of. Publish a statement, and make the build reproducible enough that someone can verify it.
+- **SELinux enforcing**, with genuinely good tooling when it blocks something — a desktop notification with a plain-language explanation and a suggested fix, not a silent failure. SELinux's bad reputation is almost entirely a UX problem.
+- `firewalld` on, sensible zones, obvious per-service toggles
+- Automatic security updates on by default, kernel updates deferred to user-chosen reboot
+- Full-disk encryption offered prominently at install, with clear explanation
+- **Flatpak permissions made visible.** Ship Flatseal, and surface an obvious "what can this app actually access?" view. Flatpak's sandboxing is a real security benefit that's invisible to most users.
+- Hardened browser defaults; no vendor-injected search deals or bundled affiliate anything
+
+**Explicitly reject:** any "anonymous usage statistics," any bundled partner software, any default that serves the project rather than the user. If the distro ever needs money, it asks directly.
+
+**Optional hardening profile** for those who want it: FIPS mode, STIG-adjacent settings, auditd rules. RHEL base makes this genuinely credible in a way an Arch respin never can be.
+
+---
+
+## 6. The Installer
+
+The originating complaint. Deserves real attention.
+
+**Don't fork Anaconda.** Its problems are UX and configuration, not architecture, and forking it is a multi-year sink.
+
+**Do:**
+
+1. **A well-crafted kickstart** doing the right thing by default — thin LVM, all selected disks used, sensible package set.
+
+2. **A guided disk flow in plain language** (§4.2). The single biggest newcomer win available.
+
+3. **A hardware-aware post-install stage.** Detect NVIDIA → install driver, handle Secure Boot signing, match Flatpak GL runtime. Detect AMD → different path. Detect a capture card → install v4l2 tooling. The user shouldn't have to know they needed any of this.
+
+4. **A first-run setup app** — the real unlock. After install, a friendly wizard:
+   - "What do you use this machine for?" → Gaming / Video & photo / Development / Home server / AI & LLMs (multi-select)
+   - Each selection installs and *configures* the relevant stack
+   - Optional components that can't ship on the ISO (Resolve, MakeMKV, CUDA) get offered here as one-click downloads
+   - Homelab services offered as Quadlets
+   - Tailscale setup offered
+   - This is where "it just works" actually happens, and it's far easier to build and iterate on than installer internals
+
+5. **Ship the ISO with a live session** so people can try before installing.
+
+---
+
+## 7. Packaging & Repositories
+
+**Layered:**
+
+| Layer | Source | Notes |
+|---|---|---|
+| Base | Rocky 10 | BaseOS + AppStream, untouched |
+| Extras | EPEL | Standard |
+| Multimedia/nonfree | RPM Fusion | NVIDIA, codecs — **do not mirror initially** |
+| Distro repo | Yours | Config packages, branding, tools, fixes |
+| Applications | Flatpak/Flathub | Desktop apps, games, anything that wants to move fast |
+
+**Your own repo should stay small.** Every package you add is a package you maintain for a decade. Candidates:
+- `<distro>-release` (repo configs, GPG keys, branding)
+- `<distro>-defaults` (the configuration that makes it *this* distro)
+- **`zlib-dummy`** — the DaVinci fix, shipped for everyone
+- `<distro>-setup` (first-run wizard)
+- `<distro>-gpu-manager` (§5.1)
+- `<distro>-quadlets` (the service library)
+- `android-tools` — **not packaged in EL10 at all**, and this audience flashes phones. Either build it or ship a fetch-and-install helper. (The helper is the five-minute win; the RPM is the polish.)
+- Possibly newer Mesa, if the Flatpak-runtime approach proves insufficient
+
+**Critical: set repo priorities so RPM Fusion and EPEL cannot conflict over ffmpeg.** This single configuration choice prevents the most recurring problem on the reference machine.
+
+**Use COPR** for early builds rather than standing up your own build infrastructure. Fedora's COPR builds for EL targets. Graduate to your own infra only when volume justifies it.
+
+---
+
+## 8. Roadmap
+
+### Phase 0 — Personal reproducible build *(weeks; start here)*
+Turn the reference machine into a **script**. A kickstart plus an Ansible playbook or shell script that reproduces it from bare metal. No ISO, no branding, no users but you.
+
+**Why this first:** it forces every implicit decision to become explicit, it's immediately useful, and if the project stops here you've still gained a disaster-recovery path for your own machine.
+
+**Deliverable:** `ks.cfg` + `post-install.sh` in a git repo, tested in a VM.
+
+### Phase 1 — First ISO *(months)*
+`mkksiso` against the Rocky ISO. Your kickstart, your package set, your defaults. Name and minimal branding. Test on real hardware and in VMs.
+
+**Deliverable:** an ISO that installs a working system with NVIDIA, Steam, and thin-LVM storage, unattended.
+
+### Phase 2 — The setup app *(months)*
+The first-run wizard (§6.4). This is where most of the actual user-facing value lives, and it's ordinary application development rather than distro engineering.
+
+**Deliverable:** role-based post-install configuration, plus the Resolve helper.
+
+### Phase 3 — Own repo and signature tools *(months)*
+COPR-based repo. The `zlib-dummy` package. GPU manager. Quadlet library. Camera tooling.
+
+**Deliverable:** things that exist nowhere else.
+
+### Phase 4 — Project *(ongoing)*
+Website, documentation, forum/Matrix, issue tracker, release cadence, security advisory process, a second maintainer.
+
+### Phase 5 — Xodus *(deferred, correctly)*
+Only after upstream matures and it's proven on dedicated sandbox hardware. Opt-in component, never a default, with full upstream credit.
+
+---
+
+## 9. Honest Risks
+
+**Single-maintainer burnout is the #1 killer of distros.** More die from one person running out of energy than from any technical problem. Mitigations: keep your own package count minimal, inherit aggressively from Rocky, automate everything, and find a second maintainer before you need one.
+
+**Security response obligation.** Shipping an OS means being responsible when something in *your* layer has a CVE. Inheriting Rocky's base covers most of it, but your packages are yours. Have a plan before the first user installs.
+
+**The "why not just use Bazzite/Nobara" question** will be asked constantly. The answer needs to be crisp: *10-year stable base, zero telemetry, mutable and tinker-friendly, homelab and workstation as first-class citizens rather than afterthoughts.*
+
+**AMD users will be disappointed** unless §2.2 is handled well and communicated honestly. Don't oversell.
+
+**Scope creep.** This document lists a lot. Phase 0 and 1 are what matter. Everything else is a maybe.
+
+**A realistic ceiling:** most respins peak at hundreds to low thousands of users. That is still a real contribution and plenty of people to help — but "much traction, very quickly" is unlikely and shouldn't be the measure of success.
+
+---
+
+## 10. Immediate Next Steps
+
+1. **Write `ks.cfg` for the current Rocky box.** Thin LVM, all disks handled, `installonly_limit=3`, RPM Fusion + EPEL with priorities set, KDE, NVIDIA, Flatpak + Flathub, Steam, Cockpit, Podman.
+2. **Write `post-install.sh`.** Everything the kickstart can't do: Flatpak installs, Flatpak permission grants, udev rules (Android, cameras, controllers), the `zlib-dummy` build, Tailscale, service enablement.
+3. **Test both in a VM.** Iterate until a from-scratch install needs zero manual steps.
+4. **Package `zlib-dummy` properly** and publish it to COPR. Smallest useful artifact, real value to strangers on day one.
+5. **Publish the DaVinci-on-EL fix repo.** Free credibility, zero maintenance, and it seeds an audience before the distro exists.
+6. **Pick a name.** Check trademarks. Register the domain and the GitHub org.
+
+Steps 1–3 are genuinely useful even if the distro never ships. Steps 4–5 help people this month.
+
+---
+
+## Appendix A — Problems Already Solved (from the reference machine)
+
+Each is a fix the distro can ship so nobody hits it again. Full detail in `rocky-homelab-full-handoff.md`.
+
+| Problem | Fix | Ship as |
+|---|---|---|
+| DaVinci installer fails on `zlib` | Empty dummy RPM named `zlib` | **Package** |
+| DaVinci AppImage won't mount | `fuse`, `fuse-libs` (FUSE2 compat) | Default package |
+| DaVinci installer only offers "Uninstall" | Run the `.run` directly; never extract and run the inner binary | Helper script + docs |
+| Jellyfin RPM repo dead (HTTP 410) | RPM Fusion | Repo config |
+| RPM Fusion ↔ EPEL ffmpeg conflict | Repo priorities | Config package |
+| Xbox controller invisible to Bluetooth | `scan on transport=le` — modern pads are BLE | Pairing helper |
+| `bluetoothctl` 5.85 segfaults on fast input | Use non-interactive mode | Documented |
+| `jstest-gtk` missing on EL10 | `joystick` package instead | Default package |
+| No `android-tools` on EL10 | Fetch helper, or build the RPM | Package/helper |
+| No Android udev rules; `plugdev` doesn't exist on EL | Ship rules using `OWNER=` or create the group | Config package |
+| gvfs blocks gphoto2 camera access | udev rules + "Camera Mode" toggle | Config + tool |
+| Flatpak services don't survive reboot | Systemd units + `loginctl enable-linger` | Quadlets/units |
+| Proton VPN silently breaks Tailscale | Service ordering + detection hook | Config + tool |
+| Root fills while other VGs sit empty | Thin LVM + `installonly_limit=3` | Installer default |
+| Installer ignores selected disks | Guided disk flow | Installer |
+| XFS labels cap at 12 characters | Validate in the installer | Installer |
+| MakeMKV hangs on ASUS drives | `sdf_Stop` in `settings.conf` | Helper script |
+| GPG keyservers blocked/timing out | Fetch keys over plain HTTPS instead | Helper scripts |
+
+---
+
+## Appendix B — Reference Hardware
+
+The machine this design grew from, and the profile it targets:
+
+- Ryzen 9 5900X, 128GB DDR4, RTX 4070 Ti Super
+- MSI MAG B550 Tomahawk, SilverStone FLP-02, Noctua cooling
+- 2× NVMe + 4× SATA SSD + 8TB HDD, LVM throughout
+- ASUS BW-16D1X-U Blu-ray, EZ Cap capture card, multi-card reader
+- Rocky Linux 10.2, KDE Plasma
+
+**Simultaneous roles:** video editing (DaVinci Studio), gaming (Steam/Proton), media server (Jellyfin, ~600-disc library), local LLM inference, remote access (Tailscale), Blu-ray archival, Android development and flashing.
+
+This is the target user. They exist in numbers, and nothing currently serves them well.

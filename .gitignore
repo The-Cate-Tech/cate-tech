@@ -1,0 +1,5 @@
+*.rpm
+*.deb
+*.AppImage
+*.tar.gz
+*.zip

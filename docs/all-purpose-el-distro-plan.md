@@ -65,20 +65,25 @@ This is not a compromise position — it's arguably the *correct* architecture. 
 - **Controller udev rules shipped by default** (see §5.4)
 - MangoHud, Gamescope, vkBasalt available and wired up
 
-### 2.2 ⚠️ EL's Mesa is old — which inverts the usual Linux GPU advice
+### 2.2 ⚠️ EL's Mesa: NOT as old as assumed — this section was partially wrong and is corrected below
 
-RHEL ships conservative, enterprise-validated Mesa. For AMD and Intel GPUs — which depend entirely on Mesa for Vulkan/OpenGL — that means **materially worse gaming performance and compatibility than Fedora or Arch**, and missing support for GPUs newer than the Mesa snapshot.
+**Correction, logged 2026-09-16 from live evidence on the reference machine.** This section originally claimed RHEL ships an old, conservative Mesa snapshot that materially hurts AMD/Intel gaming. That was checked against reality and is **wrong as a blanket statement.** As of Rocky 10.2, `mesa-dri-drivers` and `mesa-vulkan-drivers` are at **25.2.7**, a current-2025 Mesa release, and it comes straight from Rocky's own **`appstream`** base repo — not RPM Fusion, not a custom repo, not a years-old freeze. Confirmed via `dnf repoquery --qf '%{repoid}' mesa-dri-drivers` → `appstream`.
 
-NVIDIA is barely affected, because the proprietary driver ships its own complete userspace stack independent of Mesa.
+**What remains genuinely unresolved** is not the *current version* but the *cadence over EL10's full 10-year lifecycle.* One current snapshot at 10.2 does not prove AppStream will keep bumping Mesa's minor version at each ~6-month point release (10.3, 10.4, …) versus freezing it and only backporting security fixes. So the honest, defensible claim is:
 
-**This is a genuinely counterintuitive and important finding: an EL-based gaming distro is naturally *better* for NVIDIA than for AMD** — the exact inverse of conventional Linux gaming wisdom. It also happens to align with the reference hardware (RTX 4070 Ti Super).
+> **Mesa is current as of EL 10.2 (25.2.7, from base AppStream). Cadence over the lifecycle is unconfirmed — re-check at 10.3 to establish the pattern before making any lifecycle claim in marketing.**
 
-**Options:**
-- **Lean into it.** Market NVIDIA-first. Honest, differentiated ("the Linux distro where NVIDIA is the first-class citizen"), and nobody else occupies that position.
-- **Ship newer Mesa from a custom repo.** Doable, real maintenance burden, and partially undermines the stability story.
-- **Mesa via Flatpak runtime for games only.** The Flatpak runtime carries its own Mesa — so *games* get modern Mesa even when the host doesn't. Desktop compositing stays on the old stable Mesa. This is quietly elegant and mostly free.
+**Net effect on the rest of this section:** the "AMD/Intel are materially worse, NVIDIA-first is forced by Mesa staleness" reasoning is **weaker than originally written.** The reference machine hasn't yet tested a current-gen AMD GPU (the 8700G RDNA3 test in the hardware matrix is exactly what will settle this empirically). Until that test runs, treat AMD viability as **unconfirmed either way**, not confirmed-bad.
 
-**DECISION: (3) as the default, with (1) as the marketing posture.** Games get the Flatpak runtime's Mesa. The desktop gets the boring stable one. Document the AMD caveat honestly rather than letting users discover it.
+**NVIDIA-first still stands as the marketing posture — but on stronger, different grounds than "Mesa is old":** the market data is the real basis. NVIDIA holds ~90–94% of discrete GPU shipments (Jon Peddie Research, Q4 2025–Q1 2026) and ~72% of surveyed gaming configs (Steam Hardware Survey, mid-2026), and CUDA is the decisive advantage for the LLM/Resolve/editing workloads this distro targets — none of which depends on Mesa being old. NVIDIA's proprietary driver ships its own complete userspace stack independent of Mesa, so NVIDIA users are unaffected by the Mesa cadence question entirely. Lead the marketing with *market reality + CUDA*, not with a Mesa-staleness claim that live evidence just undercut.
+
+**Options for the AMD/Intel path (revised):**
+- **Test before deciding.** The 8700G RDNA3 result determines whether current AppStream Mesa is genuinely fine for modern AMD gaming or not. Don't write the AMD story until that data exists.
+- **Mesa via Flatpak runtime for games** remains a free hedge regardless — the Flatpak gaming runtime carries its own current Mesa, so games get a known-current Mesa independent of whatever the host ships, and the desktop rides the stable host Mesa. This is belt-and-suspenders that costs nothing and de-risks the cadence question entirely for gaming specifically.
+
+**DECISION (revised): Flatpak-runtime Mesa for games as the free hedge; NVIDIA-first as marketing posture grounded in market share + CUDA, not Mesa age; AMD/Intel viability marked UNCONFIRMED pending the 8700G test. Re-check base Mesa version at every EL point release and log it.**
+
+
 
 ### 2.3 ⚠️ Kernel 6.12 will age
 
@@ -157,28 +162,63 @@ Ship a **Wayland session by default, X11 session available at login**, and have 
 
 ## 4. Storage: Fix the Thing That Started This
 
-The originating complaint: Rocky's installer didn't partition all selected disks, requiring manual `pvcreate`/`vgcreate`/`lvcreate` afterward. Then, separately, root filled at 70GB while 1.8TB sat unused in another volume group.
+The originating complaint: Rocky's installer didn't partition all selected disks, requiring manual `pvcreate`/`vgcreate`/`lvcreate` afterward. Then, separately, root filled at 70GB while 1.8TB sat unused in another volume group. Later still, reclaiming that idle space for a real workflow required a live `pvresize`/`parted`/`vgextend` sequence run by hand, in a terminal, on a running system — because nothing in the original setup had asked what that disk was *for*.
 
-Both are the same root problem: **space committed to the wrong place at install time, with no easy path to move it.**
+All three incidents are the same root problem, stated precisely: **space gets committed to the wrong place at install time, with no easy, non-technical path to move it later.** The fix is not "one big pool" or "one disk per drive" — it's building the system so the *user's stated intent* decides which of those two shapes each disk gets, and then keeping that decision visible and changeable without ever requiring a terminal.
 
-**Design:**
+### 4.1 The core design principle: ask intent, per disk, in plain language — then get out of the way
 
-1. **LVM thin provisioning by default.** One pool, thin volumes for `/`, `/home`, and project storage. They share free space dynamically instead of being pre-committed. Root cannot fill while terabytes sit idle elsewhere.
+This section was previously stated as "one thin pool by default." That was too weak, and reference-machine experience overturned it directly: a striped, isolated `resolve_vg` proved to be the *correct* architecture for sustained ProRes editing, precisely because it was separate from root and couldn't be starved by, or starve, anything else. Isolation isn't a fallback for when the "real" design (one merged pool) doesn't apply — it's the right answer for any workload that is heavy, sustained, and known in advance. A single shared pool is the right answer only for the workloads that *aren't* known in advance — general system use, home directories, everyday files.
 
-2. **Every selected disk actually gets used.** A guided flow that asks intent in plain language and then does the right thing:
-   - "This disk is for the system"
-   - "This disk is for games"
-   - "This disk is for video projects" (striped, if multiple selected)
-   - "This disk is for media/storage"
-   - "Leave this disk alone"
+So the installer's job is to ask, per disk, which situation it's in — not to silently pick one shape for everything:
 
-3. **Auto-generated fstab with UUIDs, mounted, owned by the user, ready to use.** No post-install chown ritual.
+- **"This disk is for the system"** → joins the shared thin pool (root, home, the general-purpose case)
+- **"This disk is for [named heavy workflow]"** → video projects, game library, VM images, a database — gets its **own dedicated volume group**, isolated from the shared pool, sized and striped appropriately for that workload
+- **"This disk is for media/storage"** → simple, standalone filesystem, not LVM at all unless the user asks for it (see 4.4 — plenty of users want "my drive," not "part of a pool," full stop)
+- **"Leave this disk alone"** → untouched, no assumptions
 
-4. **`installonly_limit=3` by default** in `/etc/dnf/dnf.conf` — caps kernel retention. This is a one-line fix for a problem that filled a 70GB root on the reference machine.
+This is the resolution of what looked like a contradiction: dedicated pools and a shared pool aren't competing designs, they're both available, and the installer's entire job is picking correctly between them **based on what the user says they're doing**, not based on what's mathematically tidiest for LVM.
 
-5. **Thin pool monitoring on by default.** Thin provisioning's failure mode (pool exhaustion) is worse than a full filesystem, so `thin_pool_autoextend_threshold` must be configured and a desktop notification wired up. **Do not ship thin provisioning without this.**
+### 4.2 Keep people out of the terminal, and out of the partition manager, entirely
 
-6. **A post-install storage tool.** "Add this new disk to my project pool" as a GUI action, not a five-command LVM sequence.
+This is a hard requirement, not an aspiration, and it applies to both directions — install-time and every time after.
+
+The audience for this distro is explicitly people coming from Windows and macOS, where "which drive is which" is a concept everyone already understands natively — My Computer, Finder, a letter or a name, done. That mental model is not a limitation to route around; **it is the correct default UI**, and the technical machinery underneath (LVM, thin pools, striping) should be implementation detail the user never has to see unless they go looking for it on purpose.
+
+Two concrete consequences:
+
+- **KDE Partition Manager is not the answer, even though it's already installed and already easier than the terminal.** It is still a tool built for people who already understand partition tables, physical volumes, and volume groups. Someone who has successfully used a Windows PC for twenty years without knowing what a partition table is should never need to open it. If reclaiming space, adding a drive, or resizing a project pool requires opening Partition Manager, the distro has failed this requirement — that's a power-user escape hatch, not the primary path.
+- **The primary path is a purpose-built storage tool** (already listed in 4.6 below, and worth restating with teeth): it shows the user their actual physical drives, by name and by role, in plain language — "Games (1TB SSD)," "Video Projects (2TB pool)," "Photos (8TB HDD)" — not `/dev/sdg`, not `rl`, not a thin pool percentage bar. Adding a drive, dedicating it to a workflow, or reclaiming idle space from one role and handing it to another are single guided actions in this tool. The LVM commands it runs underneath — `vgextend`, `lvextend`, `xfs_growfs`, or a `pvresize`/`parted` sequence for splitting an already-allocated disk — are exactly the sequence proven safe-in-practice on the reference machine, wrapped in dry-run validation before anything commits, with the terminal-equivalent output available in an "Advanced" pane for the minority who want it, never required for the majority who don't.
+
+The design test for this whole section is simple and literal: **a person who has never opened a terminal, and would visibly recoil at KDE Partition Manager, must be able to plug in a new drive, tell the system "this one's for my games," and have it just work — without ever seeing a device path, a volume group name, or a command.**
+
+### 4.3 Mechanics that support both shapes
+
+1. **LVM thin provisioning for the shared pool specifically.** Root, home, and anything the user didn't dedicate elsewhere draw from one thin pool so root cannot starve while space sits idle in that pool — the original 70GB incident, prevented structurally rather than by picking a bigger fixed number.
+
+2. **Dedicated pools are thick-provisioned and sized to the disk(s) the user assigned them**, since the whole point of dedicating a disk to one heavy workflow is predictable, guaranteed capacity — thin provisioning's "borrow from a shared pool" model is the wrong tool once a workload has already been given its own isolated resource.
+
+3. **Every selected disk actually gets used**, per the guided flow in 4.1 — this is the direct fix for the installer silently skipping disks that were selected but never initialized.
+
+4. **Auto-generated fstab with UUIDs, mounted, owned by the user, ready to use.** No post-install chown ritual, regardless of which shape a given disk ended up taking.
+
+5. **`installonly_limit=3` by default** in `/etc/dnf/dnf.conf` — caps kernel retention. A one-line fix for a problem that filled a 70GB root on the reference machine.
+
+6. **Thin pool monitoring on by default, for the shared pool.** Thin provisioning's failure mode (pool exhaustion) is worse than a plain full filesystem, so `thin_pool_autoextend_threshold` must be configured and a desktop notification wired up before this ever ships. Dedicated pools don't need this — they're thick-provisioned by design — but the shared pool absolutely does.
+
+### 4.4 "Just give me my drives" is a fully supported, first-class choice
+
+Some users don't want pooling at all, of any kind — they want to see five drives and know exactly which one is which, the way Windows has always shown them. This must not be treated as the unsupported or degraded path. If a user dedicates every disk to "leave this alone" or a standalone role, the result should be ordinary, individual, non-LVM filesystems with obvious names — exactly like the reference machine's own 8TB static-storage drive, which has worked flawlessly as a plain, standalone, non-pooled disk the entire time. Pooling is a tool offered for the cases where it genuinely helps (the shared system pool, a dedicated heavy-workflow pool); it is never the default for its own sake, and never forced.
+
+### 4.5 Reclaiming space later must be a supported action, not an emergency procedure
+
+The reference machine's real-world reclaim — pulling unused space back out of the shared pool to grow a dedicated project pool — required, in order: `vgs`/`lvs`/`pvs` to find where the space actually was, `vgreduce` (which failed, because the disk wasn't actually empty), `pvdisplay -m` to find out why, a `pvresize --test` dry run to confirm a safe boundary, the real `pvresize`, a fresh `parted` partition table on a disk that had never had one, and finally `vgextend`. Every step of that was necessary, correct, and successfully validated with dry-runs before committing — but it took real LVM knowledge to execute safely, and a mistake at any step could have damaged a live root filesystem.
+
+**That entire sequence is exactly what the storage tool in 4.2 must reduce to one guided action.** Not because the underlying operation becomes simpler — it doesn't — but because the tool's job is to run the same validated sequence on the user's behalf, with the same dry-run-first discipline, and present the user with one plain-language question ("Move 750GB from your system drive to your Video Projects pool?") instead of eight terminal commands and three tools.
+
+### 4.6 A post-install storage tool
+
+Restated with the above folded in: "Add this new disk to my project pool," "Give this drive its own space," and "Reclaim unused space from X and give it to Y" are all single GUI actions, never a terminal sequence — this is the concrete deliverable that satisfies every requirement above.
 
 ---
 
@@ -336,7 +376,7 @@ The originating complaint. Deserves real attention.
 
 **Do:**
 
-1. **A well-crafted kickstart** doing the right thing by default — thin LVM, all selected disks used, sensible package set.
+1. **A well-crafted kickstart** doing the right thing by default — thin LVM for the shared system pool, dedicated pools for any disk the user names a heavy workflow, all selected disks used, sensible package set.
 
 2. **A guided disk flow in plain language** (§4.2). The single biggest newcomer win available.
 
@@ -394,7 +434,7 @@ Turn the reference machine into a **script**. A kickstart plus an Ansible playbo
 ### Phase 1 — First ISO *(months)*
 `mkksiso` against the Rocky ISO. Your kickstart, your package set, your defaults. Name and minimal branding. Test on real hardware and in VMs.
 
-**Deliverable:** an ISO that installs a working system with NVIDIA, Steam, and thin-LVM storage, unattended.
+**Deliverable:** an ISO that installs a working system with NVIDIA, Steam, and the shared-pool-plus-dedicated-pools storage model from §4, unattended.
 
 ### Phase 2 — The setup app *(months)*
 The first-run wizard (§6.4). This is where most of the actual user-facing value lives, and it's ordinary application development rather than distro engineering.
@@ -467,6 +507,7 @@ Each is a fix the distro can ship so nobody hits it again. Full detail in `rocky
 | XFS labels cap at 12 characters | Validate in the installer | Installer |
 | MakeMKV hangs on ASUS drives | `sdf_Stop` in `settings.conf` | Helper script |
 | GPG keyservers blocked/timing out | Fetch keys over plain HTTPS instead | Helper scripts |
+| Reclaiming idle space from the shared pool for a dedicated pool requires `vgreduce`→`pvdisplay -m`→`pvresize --test`→`pvresize`→`parted mklabel/mkpart`→`vgextend`, and a wrong step risks root | Wrap the exact validated, dry-run-first sequence in the storage tool from §4.2/4.6 as a single guided action | Tool (highest-priority item in §4) |
 
 ---
 
@@ -483,3 +524,29 @@ The machine this design grew from, and the profile it targets:
 **Simultaneous roles:** video editing (DaVinci Studio), gaming (Steam/Proton), media server (Jellyfin, ~600-disc library), local LLM inference, remote access (Tailscale), Blu-ray archival, Android development and flashing.
 
 This is the target user. They exist in numbers, and nothing currently serves them well.
+
+---
+
+## Appendix C — Verified System Baseline (reference machine, as of 2026-09-16)
+
+Actual confirmed versions on the Rocky 10.2 reference machine, pulled live rather than assumed. Useful as the "known-good" starting point for the eventual kickstart, and as the before-picture for tracking EL point-release drift.
+
+- **Rocky Linux:** 10.2 (Red Quartz)
+- **Kernel:** 6.12.0-211.54.1.el10_2.0.1.x86_64
+- **KDE Plasma:** 6.6.4 — notably *newer* than the "EPEL ships ~6.1 for EL10" assumption used earlier in planning. EPEL is tracking Plasma closer than expected; re-evaluate the "waiting on 6.7/6.8 for the VRR/wallpaper wake-from-sleep bug" concern against this — the fix may arrive via normal EPEL updates sooner than a distro-level workaround would be needed.
+- **Mesa:** 25.2.7-4.el10, from base `appstream` (see corrected §2.2 — current, not stale)
+- **NVIDIA driver:** 615.71.09, **open kernel module** (`kmod-nvidia-open-dkms` / `nvidia-open`), akmod/DKMS-built — survives kernel updates cleanly, confirmed working
+- **VRR/display:** RTX 4070 Ti Super driving an LG UltraGear over DisplayPort; VRR wake-from-sleep wallpaper-scramble bug present, mitigated by setting Adaptive Sync to a fixed policy via `kscreen-doctor` rather than "Automatic" (driver-version- and cable-dependent; not safe to force distro-wide — document as known-issue with test/revert commands, don't hardcode)
+
+**To re-verify at each point release** (10.3, 10.4, …), for the cadence question in §2.2:
+```
+rpm -q mesa-dri-drivers mesa-vulkan-drivers   # is base Mesa still current?
+plasmashell --version                          # how far is EPEL tracking Plasma?
+uname -r                                        # kernel backport level
+```
+
+## Appendix D — Repo hygiene note (reference machine)
+
+During cleanup, the reference machine was found carrying repos that Anaconda enabled by default but a desktop/workstation build doesn't need: **CRB, High Availability, Realtime, Extras, Plus** (server/cluster-oriented). Not a security risk, but dead weight against the "keep it lean" goal. Petra's kickstart should enable only what a workstation actually uses (BaseOS, AppStream, EPEL, RPM Fusion free+nonfree, plus whatever specific third-party repos ship — CUDA, Tailscale, etc.) and leave the enterprise/cluster repos disabled by default. This is also a data point for the Anaconda complaint: the stock installer's default repo set is server-shaped, not desktop-shaped.
+
+Also removed during this session: a stray `xpadneo` Copr repo + akmod that had been installed a week earlier during controller setup but was never actually needed — stock kernel HID handles the Xbox controller (sticks/triggers) fine on its own. Lesson for the kickstart/first-run: don't install `xpadneo` by default; it's only worth adding if a user specifically needs its rumble/force-feedback support that stock HID lacks.

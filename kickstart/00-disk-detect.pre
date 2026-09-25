@@ -47,13 +47,49 @@ PART_INCLUDE=/tmp/part-include.cfg
 # We then drop anything lsblk marks removable (RM=1) — USB installer
 # media, SD card readers, external drives that happen to be plugged in
 # during install.
+#
+# Two further exclusions, added after a real near-miss on the reference
+# workstation: this loop originally had no concept of "a disk that must
+# never be touched," and static_storage (a dedicated Jellyfin media
+# drive, deliberately kept OUTSIDE any LVM pool) would have been silently
+# wiped and pooled if this script had ever run unattended against it.
+#
+#   1. RESERVED_DISK_IDS: hard-excluded by stable /dev/disk/by-id path
+#      (survives reboots and /dev/sdX renumbering, unlike device names).
+#      Add more space-separated entries here as reserved drives are added.
+#
+#   2. Existing filesystem/partition signature: a blank disk is safe to
+#      assume "join the pool"; a disk that already has a filesystem on
+#      it might belong to a user who forgot it was plugged in, or hold
+#      data that matters. This is the general form of protection #1 is
+#      a specific, named instance of.
+
+RESERVED_DISK_IDS="ata-ST8000DM004-2U9188_ZR15DKNV"
 
 ALL_DISKS=""
 for dev in $(lsblk -dn -p -o NAME,TYPE | awk '$2=="disk"{print $1}'); do
     rm_flag=$(lsblk -dn -o RM "$dev" 2>/dev/null | tr -d ' ')
-    if [ "$rm_flag" = "0" ]; then
-        ALL_DISKS="$ALL_DISKS $dev"
+    if [ "$rm_flag" != "0" ]; then
+        continue
     fi
+
+    reserved=0
+    for excl_id in $RESERVED_DISK_IDS; do
+        excl_path="/dev/disk/by-id/$excl_id"
+        if [ -e "$excl_path" ] && [ "$(readlink -f "$excl_path")" = "$(readlink -f "$dev")" ]; then
+            echo "Excluding $dev (matches $excl_id) — reserved disk, not pooling" >&2
+            reserved=1
+            break
+        fi
+    done
+    [ "$reserved" = "1" ] && continue
+
+    if wipefs -n "$dev" 2>/dev/null | grep -q .; then
+        echo "Excluding $dev — existing filesystem/partition signature detected, not pooling" >&2
+        continue
+    fi
+
+    ALL_DISKS="$ALL_DISKS $dev"
 done
 ALL_DISKS=$(echo "$ALL_DISKS" | xargs)  # trim whitespace
 

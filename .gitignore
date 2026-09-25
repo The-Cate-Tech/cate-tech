@@ -3,3 +3,6 @@
 *.AppImage
 *.tar.gz
 *.zip
+*.iso
+*.qcow2
+*.img
